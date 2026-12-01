@@ -29,6 +29,7 @@ import sys
 import json
 import math
 import time
+import socket
 import threading
 
 import cv2
@@ -64,59 +65,125 @@ def load_config():
             print(f"[!] Khong doc duoc calibration.json: {e}")
 
 # ==========================================
-# KET NOI WEBSOCKET ESP32 (AUTO-RECONNECT)
+# KET NOI WEBSOCKET ESP32 (AUTO-RECONNECT + TELEMETRY)
 # ==========================================
-ws_lock = threading.Lock()
+ws_send_lock = threading.Lock()
 ws = None
 ws_connected = False
+ws_on_robot_wifi = False
+servo_enabled = False
+esp_voltage = 0.0
+esp_current = 0.0
+esp_overcurrent = False
+last_ws_err = "Dang khoi tao ket noi..."
+reconnect_event = threading.Event()
 stop_threads = False
 
-def get_ws():
-    global ws, ws_connected
-    if ws is not None:
-        try:
-            ws.sock.settimeout(0.25)
-            return ws
-        except Exception:
-            ws = None
-            ws_connected = False
-
+def check_robot_wifi():
+    """Kiem tra xem laptop da nhan IP 192.168.4.x tu Wi-Fi RobotArm chua."""
     try:
-        sock = websocket.create_connection(WS_URL, timeout=1.0)
-        sock.settimeout(0.25)
-        ws = sock
-        ws_connected = True
-        print("[OK] Da ket noi WebSocket toi ESP32!")
-        ws.send("spd 1.3")
-        return ws
+        ips = socket.gethostbyname_ex(socket.gethostname())[2]
+        return any(ip.startswith("192.168.4.") for ip in ips)
     except Exception:
+        return False
+
+def close_ws_quiet():
+    global ws, ws_connected
+    with ws_send_lock:
+        old = ws
         ws = None
         ws_connected = False
-        return None
-
-def auto_reconnect_loop():
-    global ws_connected
-    while not stop_threads:
-        if not ws_connected:
-            with ws_lock:
-                get_ws()
-        time.sleep(2.5)
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
 
 def send_robot_cmd(cmd):
-    global ws, ws_connected
+    global ws, ws_connected, last_ws_err
     if not ws_connected:
         return False
-    with ws_lock:
+    with ws_send_lock:
         if ws is None:
             ws_connected = False
             return False
         try:
             ws.send(cmd)
             return True
-        except Exception:
+        except Exception as e:
+            last_ws_err = f"Loi gui lenh: {e}"
+            print(f"[!] {last_ws_err}")
+            try:
+                ws.close()
+            except Exception:
+                pass
             ws = None
             ws_connected = False
             return False
+
+def ws_worker_loop():
+    """Luong nen: tu ket noi ESP32 (timeout 3.5s) + doc xa telemetry chong tre/nghen."""
+    global ws, ws_connected, ws_on_robot_wifi, last_ws_err
+    global servo_enabled, esp_voltage, esp_current, esp_overcurrent
+    prev_err = None
+
+    while not stop_threads:
+        ws_on_robot_wifi = check_robot_wifi()
+
+        if not ws_connected:
+            try:
+                sock = websocket.create_connection(
+                    WS_URL,
+                    timeout=3.5,
+                    enable_multithread=True,
+                )
+                sock.settimeout(0.4)
+                with ws_send_lock:
+                    ws = sock
+                    ws_connected = True
+                last_ws_err = ""
+                prev_err = None
+                print("[OK] Da ket noi WebSocket thanh cong toi ESP32 (192.168.4.1:81)!")
+                send_robot_cmd("spd 1.3")
+            except Exception as e:
+                err_txt = str(e)
+                last_ws_err = err_txt
+                if err_txt != prev_err:
+                    wifi_hint = "DA BAT WiFi RobotArm nhung cong 81 khong phan hoi (dong tab 192.168.4.1 / bam nut EN tren ESP32)" if ws_on_robot_wifi else "Chua bat WiFi RobotArm (chua co IP 192.168.4.x)"
+                    print(f"[!] Chua ket noi duoc ESP32: {err_txt} | {wifi_hint}")
+                    prev_err = err_txt
+                close_ws_quiet()
+                reconnect_event.wait(2.0)
+                reconnect_event.clear()
+                continue
+
+        # Khi da ket noi: lien tuc doc xa goi JSON telemetry cua ESP32 de tranh day buffer
+        cur_sock = ws
+        if cur_sock is None:
+            ws_connected = False
+            continue
+        try:
+            msg = cur_sock.recv()
+            if msg:
+                try:
+                    data = json.loads(msg)
+                    if data.get("tel"):
+                        if data.get("has"):
+                            esp_voltage = float(data.get("v", 0.0))
+                            esp_current = float(data.get("i", 0.0))
+                        esp_overcurrent = bool(data.get("oc", False))
+                    elif "on" in data:
+                        servo_enabled = bool(data.get("on", False))
+                except Exception:
+                    pass
+        except websocket.WebSocketTimeoutException:
+            continue
+        except Exception as e:
+            last_ws_err = f"Mat ket noi ESP32: {e}"
+            print(f"[!] {last_ws_err}")
+            close_ws_quiet()
+            reconnect_event.wait(1.5)
+            reconnect_event.clear()
 
 # ==========================================
 # KHOI TAO MEDIAPIPE HAND LANDMARKER (OFFLINE)
@@ -284,8 +351,8 @@ def main():
         input("Nhan Enter de thoat...")
         return
 
-    # Khoi dong luong ket noi ESP32 ngam
-    t_ws = threading.Thread(target=auto_reconnect_loop, daemon=True)
+    # Khoi dong luong ket noi ESP32 ngam + doc telemetry
+    t_ws = threading.Thread(target=ws_worker_loop, daemon=True)
     t_ws.start()
 
     # Mo camera (uu tien index 0 - webcam laptop; phim [c] de chuyen cam)
@@ -520,8 +587,11 @@ def main():
             # Dong 1: Trang thai LIVE / PAUSE + Thong bao chinh
             if live_control:
                 if ws_connected:
-                    badge_col = (0, 200, 80)
+                    badge_col = (0, 195, 75)
                     badge_txt = "LIVE: DANG DIEU KHIEN"
+                elif ws_on_robot_wifi:
+                    badge_col = (0, 60, 220)
+                    badge_txt = "ESP32 TREO PORT 81!"
                 else:
                     badge_col = (0, 0, 210)
                     badge_txt = "CHUA BAT WIFI RobotArm!"
@@ -529,23 +599,33 @@ def main():
                 badge_col = (0, 140, 220)
                 badge_txt = "PAUSE (MO PHONG)"
 
-            cv2.rectangle(frame, (20, 18), (275, 50), badge_col, -1)
+            cv2.rectangle(frame, (20, 18), (295, 50), badge_col, -1)
             cv2.putText(frame, badge_txt, (30, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-            cv2.putText(frame, f">> {gesture_label}", (292, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+            cv2.putText(frame, f">> {gesture_label}", (310, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 255), 2)
 
-            # Dong 2: Thong so he thong
-            ws_txt = "ESP32: DA KET NOI" if ws_connected else "ESP32: CHUA KET NOI (Can WiFi RobotArm)"
-            ws_col = (0, 255, 100) if ws_connected else (80, 120, 255)
+            # Dong 2: Thong so he thong & Chan doan ket noi ro rang
+            if ws_connected:
+                tel_str = f" ({esp_voltage:.1f}V {esp_current:.1f}A)" if esp_voltage > 0.5 else ""
+                srv_str = "Servo:ON" if servo_enabled else "Servo:OFF(Bam h)"
+                ws_txt = f"ESP32: DA KET NOI{tel_str} {srv_str}"
+                ws_col = (0, 255, 100)
+            elif ws_on_robot_wifi:
+                ws_txt = "DA BAT WiFi RobotArm - ESP32 TREO! Dong tab 192.168.4.1 & bam nut EN [w]"
+                ws_col = (0, 165, 255)
+            else:
+                ws_txt = "ESP32: CHUA KET NOI (Can bat WiFi RobotArm) [w]"
+                ws_col = (80, 120, 255)
+
             mode_txt = "Mode 1: THEO TAY 3D" if control_mode == 1 else "Mode 2: CU CHI NGON"
             j1_txt = f"Dao J1: {'ON' if j1_invert else 'OFF'}"
             roll_txt = f"Xoay J5: {'ON' if roll_enabled else 'OFF'}"
             cam_idx = cam_indices[current_cam_pos]
 
-            info_line = f"{ws_txt} | {mode_txt} | {j1_txt} | {roll_txt} | Cam [{cam_idx}] | {fps_val:.0f} FPS"
-            cv2.putText(frame, info_line, (22, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.48, ws_col, 1)
+            info_line = f"{ws_txt} | {mode_txt} | {j1_txt} | {roll_txt} | Cam[{cam_idx}] | {fps_val:.0f}FPS"
+            cv2.putText(frame, info_line, (22, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.44, ws_col, 1)
 
             # Ve 6 thanh goc Servo ben phai
             draw_servo_bars(frame, smooth_angles, live_control and ws_connected, gripper_open, gripper_close)
@@ -557,7 +637,7 @@ def main():
 
             cv2.putText(frame, status_msg, (22, h - 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 230, 120), 1)
-            keys_line = "PHIM TAT: [SPACE] Bat/Tam dung Robot | [m] Doi Che do | [h] Ve Home | [c] Doi Camera | [i] Dao J1 | [r] Bat/Tat J5 | [q] Thoat"
+            keys_line = "PHIM: [SPACE] Bat/Dung | [w] Ket noi lai | [m] Doi Mode | [h] Home | [c] Doi Cam | [i] Dao J1 | [r] J5 | [q] Thoat"
             cv2.putText(frame, keys_line, (22, h - 18),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.44, (200, 210, 220), 1)
 
@@ -574,11 +654,23 @@ def main():
                 live_control = not live_control
                 if live_control:
                     if ws_connected:
+                        if not servo_enabled:
+                            send_robot_cmd("home")
+                            send_robot_cmd("spd 1.3")
                         status_msg = "DA BAT LIVE! Dua ban tay vao khung hinh de dieu khien canh tay robot!"
+                    elif ws_on_robot_wifi:
+                        reconnect_event.set()
+                        status_msg = "DA BAT WiFi RobotArm nhung cong 81 dang bi nghen! Hay dong tab 192.168.4.1 & bam nut EN tren ESP32!"
                     else:
-                        status_msg = "DA BAT LIVE nhung CHUA KET NOI Wi-Fi 'RobotArm'! Hay bat Wi-Fi RobotArm!"
+                        reconnect_event.set()
+                        status_msg = "CHUA KET NOI Wi-Fi 'RobotArm'! Hay bat Wi-Fi RobotArm roi bam [w]!"
                 else:
                     status_msg = "DA TAM DUNG (PAUSE): Robot dung yen an toan. Bam [SPACE] de tiep tuc."
+
+            elif key == ord('w'):
+                close_ws_quiet()
+                reconnect_event.set()
+                status_msg = "Dang thu ket noi lai WebSocket toi ESP32 (192.168.4.1:81)..."
 
             elif key == ord('m'):
                 control_mode = 2 if control_mode == 1 else 1
@@ -594,9 +686,9 @@ def main():
                     send_robot_cmd("home")
                     send_robot_cmd(f"j 5 {gripper_open}")
                     last_sent = [90, 90, 90, 90, 90, gripper_open]
-                    status_msg = "DA GUI LENH VE HOME AN TOAN!"
+                    status_msg = "DA GUI LENH VE HOME & BAT SERVO AN TOAN!"
                 else:
-                    status_msg = "Da reset goc mo phong ve Home (Chua ket noi Wi-Fi RobotArm)."
+                    status_msg = "Da reset goc mo phong ve Home (Chua ket noi ESP32)."
 
             elif key == ord('i'):
                 j1_invert = not j1_invert
@@ -626,16 +718,12 @@ def main():
 
     finally:
         stop_threads = True
+        reconnect_event.set()
         if cap is not None:
             cap.release()
         cv2.destroyAllWindows()
         detector.close()
-        with ws_lock:
-            if ws is not None:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
+        close_ws_quiet()
         print("[OK] Da dong chuong trinh dieu khien bang cu chi tay an toan.")
 
 if __name__ == "__main__":
