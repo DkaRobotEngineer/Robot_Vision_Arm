@@ -72,6 +72,9 @@ ws = None
 ws_connected = False
 ws_on_robot_wifi = False
 servo_enabled = False
+esp_v2_smooth = False
+esp_speed = 1.0
+esp_acc = 0.8
 esp_voltage = 0.0
 esp_current = 0.0
 esp_overcurrent = False
@@ -124,7 +127,7 @@ def send_robot_cmd(cmd):
 def ws_worker_loop():
     """Luong nen: tu ket noi ESP32 (timeout 3.5s) + doc xa telemetry chong tre/nghen."""
     global ws, ws_connected, ws_on_robot_wifi, last_ws_err
-    global servo_enabled, esp_voltage, esp_current, esp_overcurrent
+    global servo_enabled, esp_v2_smooth, esp_voltage, esp_current, esp_overcurrent
     prev_err = None
 
     while not stop_threads:
@@ -141,10 +144,12 @@ def ws_worker_loop():
                 with ws_send_lock:
                     ws = sock
                     ws_connected = True
+                esp_v2_smooth = False
                 last_ws_err = ""
                 prev_err = None
                 print("[OK] Da ket noi WebSocket thanh cong toi ESP32 (192.168.4.1:81)!")
-                send_robot_cmd("spd 1.3")
+                send_robot_cmd(f"spd {esp_speed:.1f}")
+                send_robot_cmd(f"acc {esp_acc:.1f}")
             except Exception as e:
                 err_txt = str(e)
                 last_ws_err = err_txt
@@ -174,6 +179,8 @@ def ws_worker_loop():
                         esp_overcurrent = bool(data.get("oc", False))
                     elif "on" in data:
                         servo_enabled = bool(data.get("on", False))
+                        if "acc" in data:
+                            esp_v2_smooth = True
                 except Exception:
                     pass
         except websocket.WebSocketTimeoutException:
@@ -335,7 +342,7 @@ def draw_servo_bars(frame, angles, live_mode, gripper_open, gripper_close):
 # CHUONG TRINH CHINH
 # ==========================================
 def main():
-    global stop_threads
+    global stop_threads, esp_speed, esp_acc
 
     load_config()
     gripper_open = int(config_data.get("gripper_open", 35))
@@ -561,18 +568,31 @@ def main():
                 # Ve khung xuong ban tay
                 draw_hand_skeleton(frame, lm, is_gripping)
 
-                # Gui lenh sang ESP32 neu dang BAT LIVE
+                # Gui lenh sang ESP32 neu dang BAT LIVE (vi buoc 0.5 do + gom goi dong bo V2)
                 if live_control and ws_connected and (now - last_send_time >= SEND_INTERVAL):
-                    sent_any = False
+                    changed = False
+                    vals_f = [round(smooth_angles[k] * 2.0) / 2.0 for k in range(6)]
                     for j_idx in range(6):
-                        val_i = int(round(smooth_angles[j_idx]))
-                        deadband = 1 if j_idx == 5 else 2
-                        if abs(val_i - last_sent[j_idx]) >= deadband:
-                            if send_robot_cmd(f"j {j_idx} {val_i}"):
-                                last_sent[j_idx] = val_i
-                                sent_any = True
-                    if sent_any:
-                        last_send_time = now
+                        deadband = 0.5 if esp_v2_smooth else (1.0 if j_idx == 5 else 1.5)
+                        if abs(vals_f[j_idx] - last_sent[j_idx]) >= deadband:
+                            changed = True
+                            break
+                    if changed:
+                        if esp_v2_smooth:
+                            cmd = "all " + " ".join(f"{v:.1f}" for v in vals_f)
+                            if send_robot_cmd(cmd):
+                                last_sent = list(vals_f)
+                                last_send_time = now
+                        else:
+                            sent_any = False
+                            for j_idx in range(6):
+                                deadband = 1.0 if j_idx == 5 else 1.5
+                                if abs(vals_f[j_idx] - last_sent[j_idx]) >= deadband:
+                                    if send_robot_cmd(f"j {j_idx} {vals_f[j_idx]:.1f}"):
+                                        last_sent[j_idx] = vals_f[j_idx]
+                                        sent_any = True
+                            if sent_any:
+                                last_send_time = now
             else:
                 three_finger_start = None
                 gesture_label = "KHONG THAY BAN TAY - Robot dang giu yen vi tri an toan"
@@ -637,9 +657,9 @@ def main():
 
             cv2.putText(frame, status_msg, (22, h - 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 230, 120), 1)
-            keys_line = "PHIM: [SPACE] Bat/Dung | [w] Ket noi lai | [m] Doi Mode | [h] Home | [c] Doi Cam | [i] Dao J1 | [r] J5 | [q] Thoat"
+            keys_line = "PHIM: [SPACE] Bat/Dung | [ / ] Cham-Nhanh | [w] Ket noi | [m] Mode | [h] Home | [c] Cam | [i] Dao J1 | [r] J5 | [q] Thoat"
             cv2.putText(frame, keys_line, (22, h - 18),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.44, (200, 210, 220), 1)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.43, (200, 210, 220), 1)
 
             cv2.imshow("Robot Hand Gesture Control", frame)
 
@@ -656,8 +676,9 @@ def main():
                     if ws_connected:
                         if not servo_enabled:
                             send_robot_cmd("home")
-                            send_robot_cmd("spd 1.3")
-                        status_msg = "DA BAT LIVE! Dua ban tay vao khung hinh de dieu khien canh tay robot!"
+                        send_robot_cmd(f"spd {esp_speed:.1f}")
+                        send_robot_cmd(f"acc {esp_acc:.1f}")
+                        status_msg = f"DA BAT LIVE (Toc do {esp_speed:.1f}x, Do em {esp_acc:.1f}x)! Dua tay vao khung de dieu khien!"
                     elif ws_on_robot_wifi:
                         reconnect_event.set()
                         status_msg = "DA BAT WiFi RobotArm nhung cong 81 dang bi nghen! Hay dong tab 192.168.4.1 & bam nut EN tren ESP32!"
@@ -666,6 +687,22 @@ def main():
                         status_msg = "CHUA KET NOI Wi-Fi 'RobotArm'! Hay bat Wi-Fi RobotArm roi bam [w]!"
                 else:
                     status_msg = "DA TAM DUNG (PAUSE): Robot dung yen an toan. Bam [SPACE] de tiep tuc."
+
+            elif key == ord('['):
+                esp_speed = max(0.3, round(esp_speed - 0.1, 1))
+                esp_acc = max(0.3, round(esp_acc - 0.1, 1))
+                if ws_connected:
+                    send_robot_cmd(f"spd {esp_speed:.1f}")
+                    send_robot_cmd(f"acc {esp_acc:.1f}")
+                status_msg = f"Da giam toc do & tang do em: spd={esp_speed:.1f}x, acc={esp_acc:.1f}x"
+
+            elif key == ord(']'):
+                esp_speed = min(1.8, round(esp_speed + 0.1, 1))
+                esp_acc = min(1.8, round(esp_acc + 0.1, 1))
+                if ws_connected:
+                    send_robot_cmd(f"spd {esp_speed:.1f}")
+                    send_robot_cmd(f"acc {esp_acc:.1f}")
+                status_msg = f"Da tang toc do: spd={esp_speed:.1f}x, acc={esp_acc:.1f}x"
 
             elif key == ord('w'):
                 close_ws_quiet()
