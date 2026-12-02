@@ -216,19 +216,55 @@ def create_hand_detector():
     return vision.HandLandmarker.create_from_options(options)
 
 # ==========================================
-# HO TRO CAMERA (UU TIEN WEBCAM LAPTOP)
+# HO TRO CAMERA (MO NHANH, CHONG TREO WINDOWS)
 # ==========================================
 def open_camera(index):
-    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-    if cap.isOpened():
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 30)
-        ret, frame = cap.read()
-        if ret and frame is not None:
-            return cap
-    if cap is not None:
-        cap.release()
+    """Mo camera an toan tren Windows: thu DSHOW truoc, loi thi tu chuyen sang MSMF (co timeout)."""
+    params = [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 2500,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2500,
+    ]
+    for b_name, backend in (("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF)):
+        print(f"    -> Thu Camera [{index}] ({b_name})...", flush=True)
+        cap = None
+        try:
+            cap = cv2.VideoCapture(index, backend, params)
+            if not cap.isOpened():
+                cap.release()
+                continue
+
+            # Doc thu 1 khung hinh o do phan giai mac dinh truoc (tranh treo khi ep FPS/size)
+            ok = False
+            for _ in range(3):
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.size > 0:
+                    ok = True
+                    break
+                time.sleep(0.05)
+
+            if not ok:
+                cap.release()
+                continue
+
+            # Nang len 1280x720 (khong ep CAP_PROP_FPS de tranh deadlock driver Windows)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            ret2, frame2 = cap.read()
+            if ret2 and frame2 is not None and frame2.size > 0:
+                h, w = frame2.shape[:2]
+                print(f"[OK] Da mo Camera [{index}] ({b_name}, {w}x{h})!", flush=True)
+                return cap
+
+            cap.release()
+        except Exception as e:
+            print(f"    [!] Loi {b_name} idx={index}: {e}", flush=True)
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
     return None
 
 # ==========================================
@@ -352,33 +388,36 @@ def main():
     print("=" * 68)
     print("  DIEU KHIEN CANH TAY ROBOT 5-DOF BANG CU CHI BAN TAY (AI MEDIAPIPE)")
     print("=" * 68)
-    print("[*] Dang nap mo hinh AI nhan dien ban tay cuc bo (100% Offline)...")
-    detector = create_hand_detector()
-    if detector is None:
-        input("Nhan Enter de thoat...")
-        return
 
-    # Khoi dong luong ket noi ESP32 ngam + doc telemetry
-    t_ws = threading.Thread(target=ws_worker_loop, daemon=True)
-    t_ws.start()
-
-    # Mo camera (uu tien index 0 - webcam laptop; phim [c] de chuyen cam)
-    cam_indices = [0, 1, 2, 3]
+    # 1. Mo camera TRUOC khi nap MediaPipe & WebSocket (tranh xung dot COM/DirectShow tren Windows)
+    #    Thu thu tu 0 -> 2 -> 1 -> 3 (tranh Snap Camera thuong nam o index 1)
+    cam_indices = [0, 2, 1, 3]
     current_cam_pos = 0
     cap = None
     for pos, idx in enumerate(cam_indices):
-        print(f"[*] Dang thu mo Camera index [{idx}]...")
+        print(f"[*] Dang thu mo Camera index [{idx}]...", flush=True)
         cap = open_camera(idx)
         if cap is not None:
             current_cam_pos = pos
-            print(f"[OK] Da mo Camera index [{idx}]!")
             break
 
     if cap is None:
-        print("[LOI] Khong tim thay camera nao! Kiem tra quyen truy cap webcam Windows.")
-        detector.close()
+        print("[LOI] Khong tim thay camera nao! Kiem tra quyen truy cap webcam Windows hoac dong app dang dung cam.")
         input("Nhan Enter de thoat...")
         return
+
+    # 2. Nap mo hinh AI MediaPipe Offline
+    print("[*] Dang nap mo hinh AI nhan dien ban tay cuc bo (100% Offline)...", flush=True)
+    detector = create_hand_detector()
+    if detector is None:
+        cap.release()
+        input("Nhan Enter de thoat...")
+        return
+
+    # 3. Khoi dong luong ket noi ESP32 ngam + doc telemetry
+    t_ws = threading.Thread(target=ws_worker_loop, daemon=True)
+    t_ws.start()
+    print("[OK] San sang! Dang hien cua so dieu khien camera...", flush=True)
 
     # Trang thai dieu khien
     live_control = False           # Mac dinh PAUSE an toan; bam SPACE de BAT LIVE
